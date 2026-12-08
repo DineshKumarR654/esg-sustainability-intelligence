@@ -1,0 +1,84 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr: none
+
+variables:
+  pythonVersion: '3.11'
+  azureServiceConnection: 'REPLACE_WITH_AZURE_SERVICE_CONNECTION'
+  resourceGroup: 'rg-esg-intelligence'
+  location: 'eastus'
+  appName: 'REPLACE_WITH_GLOBALLY_UNIQUE_APP_NAME'
+
+stages:
+- stage: TestAndPackage
+  displayName: Test and package
+  jobs:
+  - job: Tests
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements-dev.txt
+        pytest -q
+      displayName: Install dependencies and run tests
+    - task: ArchiveFiles@2
+      inputs:
+        rootFolderOrFile: '$(Build.SourcesDirectory)'
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: '$(Build.ArtifactStagingDirectory)/esg-app.zip'
+        replaceExistingArchive: true
+        excludePatterns: |
+          .git/**
+          .venv/**
+          data/**
+          tests/**
+          **/__pycache__/**
+    - publish: '$(Build.ArtifactStagingDirectory)/esg-app.zip'
+      artifact: webapp
+
+- stage: Deploy
+  displayName: Provision and deploy to Azure App Service
+  dependsOn: TestAndPackage
+  condition: succeeded()
+  jobs:
+  - deployment: AzureWebApp
+    environment: esg-production
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: webapp
+          - task: AzureCLI@2
+            displayName: Provision Azure resources with Bicep
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az group create --name '$(resourceGroup)' --location '$(location)' --output none
+                az deployment group create \
+                  --resource-group '$(resourceGroup)' \
+                  --template-file '$(Build.SourcesDirectory)/infra/main.bicep' \
+                  --parameters appName='$(appName)' location='$(location)' \
+                  --output table
+          - task: AzureWebApp@1
+            displayName: Deploy Python application
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: $(appName)
+              package: '$(Pipeline.Workspace)/webapp/esg-app.zip'
+              runtimeStack: 'PYTHON|3.11'
+              startUpCommand: 'python -m pip install -r requirements.txt && uvicorn app.main:app --host 0.0.0.0 --port 8000'
